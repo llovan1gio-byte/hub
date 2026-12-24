@@ -37,8 +37,8 @@ local Config = {
 	Subtitle = "Violence District",
 	MenuKey = Enum.KeyCode.RightShift,
 
-	-- Boton que, mantenido sobre el mundo (no sobre el menu), deja que el juego mueva la camara.
-	CameraButton = Enum.UserInputType.MouseButton1,
+	-- Botones que, mantenidos sobre el mundo (no sobre el menu), dejan que el juego mueva la camara.
+	CameraButtons = { Enum.UserInputType.MouseButton1, Enum.UserInputType.MouseButton2 },
 
 	-- Carpeta del mapa bajo Workspace y nombres posibles de la carpeta de generadores.
 	MapPath = { "Map" },
@@ -782,6 +782,7 @@ local GUARD_NAME = "GenHubMouse_" .. HttpService:GenerateGUID(false)
 local guardActive = false
 local savedIconEnabled = nil
 local cameraHold = false
+local cameraButtonsHeld = {}
 
 local function startGuard()
 	if guardActive then
@@ -818,6 +819,7 @@ end
 
 local function setMenuVisible(visible)
 	cameraHold = false
+	table.clear(cameraButtonsHeld)
 	main.Visible = visible
 	cursor.Visible = visible
 	if visible then
@@ -833,20 +835,31 @@ closeButton.MouseButton1Click:Connect(function()
 	setMenuVisible(false)
 end)
 
+local function isCameraButton(input)
+	for _, buttonType in ipairs(Config.CameraButtons) do
+		if input.UserInputType == buttonType then
+			return true
+		end
+	end
+	return false
+end
+
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then
 		return
 	end
 	if input.KeyCode == Config.MenuKey then
 		setMenuVisible(not main.Visible)
-	elseif input.UserInputType == Config.CameraButton and main.Visible then
+	elseif main.Visible and isCameraButton(input) then
+		cameraButtonsHeld[input.UserInputType] = true
 		cameraHold = true
 	end
 end))
 
 track(UserInputService.InputEnded:Connect(function(input)
-	if input.UserInputType == Config.CameraButton then
-		cameraHold = false
+	if isCameraButton(input) then
+		cameraButtonsHeld[input.UserInputType] = nil
+		cameraHold = next(cameraButtonsHeld) ~= nil
 	end
 end))
 
