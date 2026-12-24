@@ -37,6 +37,9 @@ local Config = {
 	Subtitle = "Violence District",
 	MenuKey = Enum.KeyCode.RightShift,
 
+	-- Boton que, mantenido sobre el mundo (no sobre el menu), deja que el juego mueva la camara.
+	CameraButton = Enum.UserInputType.MouseButton1,
+
 	-- Carpeta del mapa bajo Workspace y nombres posibles de la carpeta de generadores.
 	MapPath = { "Map" },
 	FolderNames = { "Generators", "new Generators", "Generator" },
@@ -778,6 +781,7 @@ end)
 local GUARD_NAME = "GenHubMouse_" .. HttpService:GenerateGUID(false)
 local guardActive = false
 local savedIconEnabled = nil
+local cameraHold = false
 
 local function startGuard()
 	if guardActive then
