@@ -1,0 +1,858 @@
+--[[
+    GenHub.lua - hub gris y limpio con ESP de generadores para Violence District (Roblox), cliente, Luau.
+    Estado: NO ejecutado ni probado.
+
+    Datos tomados de tus capturas de Dex:
+      Workspace.Map.Generators > varios hijos llamados "Generator"
+    Supuesto a verificar: cada "Generator" es un Model (por el icono).
+    Desconocido: si el juego guarda el progreso/estado de cada generador. Por eso no hay color de "terminado".
+
+    Abrir/cerrar el menu: Config.MenuKey (por defecto RightShift).
+    Control por consola: shared.GenHub.Unload()
+    Reemplaza a GenESP.lua: si estaba cargado, este script lo detiene.
+]]
+
+if shared.GenHub then
+	pcall(shared.GenHub.Unload)
+end
+if shared.GenESP then
+	pcall(shared.GenESP.Stop)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+
+--------------------------------------------------------------------------
+-- Config
+--------------------------------------------------------------------------
+local Config = {
+	Title = "Gen Hub",
+	Subtitle = "Violence District",
+	MenuKey = Enum.KeyCode.RightShift,
+
+	-- Ruta bajo Workspace (de tus capturas de Dex).
+	Path = { "Map", "Generators" },
+
+	-- Limite de seguridad (el motor dibuja como maximo 31 Highlight a la vez).
+	MaxEntries = 24,
+
+	DefaultColor = Color3.fromRGB(255, 200, 60),
+	DefaultFillTransparency = 0.6,
+}
+
+local Theme = {
+	Bg = Color3.fromRGB(28, 28, 31),
+	Card = Color3.fromRGB(37, 37, 41),
+	Stroke = Color3.fromRGB(58, 58, 64),
+	Text = Color3.fromRGB(232, 232, 235),
+	Dim = Color3.fromRGB(145, 145, 152),
+	Off = Color3.fromRGB(66, 66, 72),
+	OffKnob = Color3.fromRGB(150, 150, 156),
+	On = Color3.fromRGB(196, 196, 202),
+	OnKnob = Color3.fromRGB(28, 28, 31),
+}
+
+local QuickColors = {
+	Color3.fromRGB(255, 200, 60),
+	Color3.fromRGB(90, 220, 120),
+	Color3.fromRGB(255, 80, 80),
+	Color3.fromRGB(90, 170, 255),
+	Color3.fromRGB(80, 220, 230),
+	Color3.fromRGB(230, 100, 230),
+	Color3.fromRGB(240, 240, 240),
+}
+
+--------------------------------------------------------------------------
+-- Utilidades y limpieza
+--------------------------------------------------------------------------
+local Cleanup = { connections = {}, instances = {}, callbacks = {} }
+
+local function track(connection)
+	table.insert(Cleanup.connections, connection)
+	return connection
+end
+
+local function safeCall(fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		warn("[GenHub] " .. tostring(err))
+	end
+	return ok
+end
+
+local function new(className, props, parent)
+	local inst = Instance.new(className)
+	for key, value in pairs(props) do
+		inst[key] = value
+	end
+	if parent then
+		inst.Parent = parent
+	end
+	return inst
+end
+
+local function corner(parent, radius)
+	return new("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, parent)
+end
+
+local function stroke(parent, color)
+	return new("UIStroke", {
+		Color = color or Theme.Stroke,
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, parent)
+end
+
+local function resolveGuiParent()
+	local okHui, hui = pcall(function()
+		return gethui and gethui() or nil
+	end)
+	if okHui and hui then
+		return hui
+	end
+	local okCore, core = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if okCore and core then
+		local probe = Instance.new("Folder")
+		local okParent = pcall(function()
+			probe.Parent = core
+		end)
+		probe:Destroy()
+		if okParent then
+			return core
+		end
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function getRoot(character)
+	if not character then
+		return nil
+	end
+	return character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+end
+
+local function getPosition(inst)
+	if inst:IsA("Model") then
+		return inst:GetPivot().Position
+	end
+	return inst.Position
+end
+
+local function getAdorneePart(inst)
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst.PrimaryPart then
+		return inst.PrimaryPart
+	end
+	local root = inst:FindFirstChild("RootPart")
+	if root and root:IsA("BasePart") then
+		return root
+	end
+	return inst:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local warned = {}
+local function warnOnce(key, text)
+	if not warned[key] then
+		warned[key] = true
+		warn("[GenHub] " .. text)
+	end
+end
+
+local lastStatus = nil
+local function status(text)
+	if text ~= lastStatus then
+		lastStatus = text
+		print("[GenHub] " .. text)
+	end
+end
+
+--------------------------------------------------------------------------
+-- Motor del ESP de generadores
+--------------------------------------------------------------------------
+local guiParent = resolveGuiParent()
+
+local container = new("Folder", { Name = HttpService:GenerateGUID(false) })
+table.insert(Cleanup.instances, container)
+container.Parent = guiParent
+
+local style = {
+	color = Config.DefaultColor,
+	fill = Config.DefaultFillTransparency,
+	labels = true,
+}
+
+local entries = {} -- [Instance] = { highlight, billboard, label }
+local entryCount = 0
+local espEnabled = false
+
+local function removeEntry(inst)
+	local entry = entries[inst]
+	if not entry then
+		return
+	end
+	entries[inst] = nil
+	entryCount -= 1
+	entry.highlight:Destroy()
+	entry.billboard:Destroy()
+end
+
+local function clearEntries()
+	local list = {}
+	for inst in pairs(entries) do
+		table.insert(list, inst)
+	end
+	for _, inst in ipairs(list) do
+		removeEntry(inst)
+	end
+end
+
+local function applyStyle()
+	for _, entry in pairs(entries) do
+		entry.highlight.FillColor = style.color
+		entry.highlight.OutlineColor = style.color
+		entry.highlight.FillTransparency = style.fill
+		entry.label.TextColor3 = style.color
+		entry.billboard.Enabled = style.labels
+	end
+end
+
+local function addEntry(inst)
+	if entries[inst] or entryCount >= Config.MaxEntries then
+		return
+	end
+	local part = getAdorneePart(inst)
+	if not part then
+		warnOnce(inst, "Sin BasePart utilizable en " .. inst:GetFullName())
+		return
+	end
+
+	local highlight = new("Highlight", {
+		Adornee = inst,
+		FillColor = style.color,
+		OutlineColor = style.color,
+		FillTransparency = style.fill,
+		OutlineTransparency = 0,
+		DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+	}, container)
+
+	local billboard = new("BillboardGui", {
+		Adornee = part,
+		AlwaysOnTop = true,
+		Size = UDim2.fromOffset(140, 28),
+		StudsOffset = Vector3.new(0, 4, 0),
+		ResetOnSpawn = false,
+		Enabled = style.labels,
+	}, container)
+
+	local label = new("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextColor3 = style.color,
+		TextStrokeTransparency = 0.5,
+		Text = "Generador",
+	}, billboard)
+
+	entries[inst] = { highlight = highlight, billboard = billboard, label = label }
+	entryCount += 1
+end
+
+local function findFolder()
+	local node = Workspace
+	for _, name in ipairs(Config.Path) do
+		node = node:FindFirstChild(name)
+		if not node then
+			return nil
+		end
+	end
+	return node
+end
+
+local function sync()
+	local folder = findFolder()
+	local present = {}
+
+	if folder then
+		for _, child in ipairs(folder:GetChildren()) do
+			if child:IsA("Model") or child:IsA("BasePart") then
+				present[child] = true
+				addEntry(child)
+			else
+				warnOnce(child, "Hijo no esperado: " .. child:GetFullName() .. " [" .. child.ClassName .. "]")
+			end
+		end
+	end
+
+	local stale = {}
+	for inst in pairs(entries) do
+		if not present[inst] or not inst:IsDescendantOf(Workspace) then
+			table.insert(stale, inst)
+		end
+	end
+	for _, inst in ipairs(stale) do
+		removeEntry(inst)
+	end
+
+	if not folder then
+		status("Esperando Workspace." .. table.concat(Config.Path, ".") .. " (no existe todavia)")
+	else
+		status(entryCount .. " generadores resaltados")
+	end
+end
+
+local function updateLabels()
+	if not style.labels then
+		return
+	end
+	local myRoot = getRoot(LocalPlayer.Character)
+	for inst, entry in pairs(entries) do
+		if myRoot then
+			entry.label.Text = string.format("Generador | %dm", math.floor((getPosition(inst) - myRoot.Position).Magnitude))
+		else
+			entry.label.Text = "Generador"
+		end
+	end
+end
+
+local function setEsp(value)
+	espEnabled = value and true or false
+	if espEnabled then
+		sync()
+	else
+		clearEntries()
+		status("ESP de generadores desactivado")
+	end
+end
+
+do
+	local syncTimer, labelTimer = 0, 0
+	track(RunService.Heartbeat:Connect(function(dt)
+		if not espEnabled then
+			return
+		end
+		syncTimer += dt
+		labelTimer += dt
+		if syncTimer >= 1 then
+			syncTimer = 0
+			sync()
+		end
+		if labelTimer >= 0.1 then
+			labelTimer = 0
+			updateLabels()
+		end
+	end))
+end
+
+table.insert(Cleanup.callbacks, function()
+	espEnabled = false
+	clearEntries()
+end)
+
+--------------------------------------------------------------------------
+-- Interfaz
+--------------------------------------------------------------------------
+local screenGui = new("ScreenGui", {
+	Name = HttpService:GenerateGUID(false),
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	DisplayOrder = 999,
+	IgnoreGuiInset = true,
+})
+table.insert(Cleanup.instances, screenGui)
+
+local WINDOW_W, WINDOW_H, TITLE_H = 360, 440, 40
+
+local main = new("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(WINDOW_W, WINDOW_H),
+	Position = UDim2.new(0, 40, 0.5, -WINDOW_H / 2),
+	BackgroundColor3 = Theme.Bg,
+	BorderSizePixel = 0,
+	ClipsDescendants = true,
+}, screenGui)
+corner(main, 10)
+stroke(main)
+
+-- Boton modal: libera el mouse cuando el juego lo tiene bloqueado (no verificado en este juego).
+new("TextButton", {
+	Size = UDim2.fromOffset(0, 0),
+	BackgroundTransparency = 1,
+	Text = "",
+	Modal = true,
+}, main)
+
+local titleBar = new("Frame", {
+	Size = UDim2.new(1, 0, 0, TITLE_H),
+	BackgroundTransparency = 1,
+	Active = true,
+}, main)
+
+new("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(14, 0),
+	Size = UDim2.new(1, -100, 1, 0),
+	Text = string.format('<b>%s</b>  <font color="rgb(145,145,152)">%s</font>', Config.Title, Config.Subtitle),
+	RichText = true,
+	TextColor3 = Theme.Text,
+	Font = Enum.Font.Gotham,
+	TextSize = 14,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+new("Frame", {
+	AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 0, 1, 0),
+	Size = UDim2.new(1, 0, 0, 1),
+	BackgroundColor3 = Theme.Stroke,
+	BorderSizePixel = 0,
+}, titleBar)
+
+local function titleButton(text, offsetX)
+	local button = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, offsetX, 0.5, 0),
+		Size = UDim2.fromOffset(26, 26),
+		BackgroundColor3 = Theme.Card,
+		BorderSizePixel = 0,
+		Text = text,
+		TextColor3 = Theme.Dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		AutoButtonColor = true,
+	}, titleBar)
+	corner(button, 6)
+	return button
+end
+
+local closeButton = titleButton("×", -10)
+local minimizeButton = titleButton("–", -42)
+
+local content = new("ScrollingFrame", {
+	Position = UDim2.fromOffset(0, TITLE_H + 1),
+	Size = UDim2.new(1, 0, 1, -(TITLE_H + 1)),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = Theme.Stroke,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, main)
+
+new("UIPadding", {
+	PaddingTop = UDim.new(0, 10),
+	PaddingBottom = UDim.new(0, 10),
+	PaddingLeft = UDim.new(0, 12),
+	PaddingRight = UDim.new(0, 12),
+}, content)
+
+new("UIListLayout", {
+	Padding = UDim.new(0, 10),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, content)
+
+local layoutCounter = 0
+local function nextOrder()
+	layoutCounter += 1
+	return layoutCounter
+end
+
+local function addCard(titleText)
+	local card = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = Theme.Card,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+	}, content)
+	corner(card, 8)
+	stroke(card)
+	new("UIPadding", {
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 12),
+		PaddingLeft = UDim.new(0, 12),
+		PaddingRight = UDim.new(0, 12),
+	}, card)
+	new("UIListLayout", {
+		Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, card)
+	new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		Text = string.upper(titleText),
+		TextColor3 = Theme.Dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = 0,
+	}, card)
+	return card
+end
+
+local tweenInfo = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function addToggle(parent, text, default, onChange)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, parent)
+
+	new("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -52, 1, 0),
+		Text = text,
+		TextColor3 = Theme.Text,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local switch = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(40, 20),
+		BackgroundColor3 = Theme.Off,
+		Text = "",
+		AutoButtonColor = false,
+	}, row)
+	corner(switch, 10)
+
+	local knob = new("Frame", {
+		Size = UDim2.fromOffset(16, 16),
+		Position = UDim2.fromOffset(2, 2),
+		BackgroundColor3 = Theme.OffKnob,
+		BorderSizePixel = 0,
+	}, switch)
+	corner(knob, 8)
+
+	local state = false
+	local api = {}
+
+	local function render(animated)
+		local goalSwitch = { BackgroundColor3 = state and Theme.On or Theme.Off }
+		local goalKnob = {
+			BackgroundColor3 = state and Theme.OnKnob or Theme.OffKnob,
+			Position = state and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2),
+		}
+		if animated then
+			TweenService:Create(switch, tweenInfo, goalSwitch):Play()
+			TweenService:Create(knob, tweenInfo, goalKnob):Play()
+		else
+			switch.BackgroundColor3 = goalSwitch.BackgroundColor3
+			knob.BackgroundColor3 = goalKnob.BackgroundColor3
+			knob.Position = goalKnob.Position
+		end
+	end
+
+	function api.Set(value, silent)
+		state = value and true or false
+		render(not silent)
+		if not silent then
+			safeCall(onChange, state)
+		end
+	end
+
+	switch.MouseButton1Click:Connect(function()
+		api.Set(not state)
+	end)
+
+	api.Set(default, true)
+	return api
+end
+
+local activeSliderDrag = nil
+
+local function addSlider(parent, text, minValue, maxValue, default, step, format, onChange)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 38),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, parent)
+
+	new("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -60, 0, 16),
+		Text = text,
+		TextColor3 = Theme.Text,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, row)
+
+	local valueLabel = new("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.fromOffset(60, 16),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.Dim,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, row)
+
+	local bar = new("Frame", {
+		Position = UDim2.new(0, 0, 0, 26),
+		Size = UDim2.new(1, 0, 0, 4),
+		BackgroundColor3 = Theme.Off,
+		BorderSizePixel = 0,
+	}, row)
+	corner(bar, 2)
+
+	local fill = new("Frame", {
+		Size = UDim2.new(0, 0, 1, 0),
+		BackgroundColor3 = Theme.On,
+		BorderSizePixel = 0,
+	}, bar)
+	corner(fill, 2)
+
+	local hit = new("TextButton", {
+		Position = UDim2.new(0, 0, 0, 18),
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+		Text = "",
+	}, row)
+
+	local api = { Value = default }
+
+	function api.Set(value, silent)
+		value = math.clamp(math.round(value / step) * step, minValue, maxValue)
+		api.Value = value
+		fill.Size = UDim2.new((value - minValue) / (maxValue - minValue), 0, 1, 0)
+		valueLabel.Text = format(value)
+		if not silent then
+			safeCall(onChange, value)
+		end
+	end
+
+	local function fromX(x)
+		local alpha = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		api.Set(minValue + alpha * (maxValue - minValue))
+	end
+
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeSliderDrag = fromX
+			fromX(input.Position.X)
+		end
+	end)
+
+	api.Set(default, true)
+	return api
+end
+
+local function addButton(parent, text, onClick)
+	local button = new("TextButton", {
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundColor3 = Theme.Bg,
+		BorderSizePixel = 0,
+		Text = text,
+		TextColor3 = Theme.Text,
+		Font = Enum.Font.Gotham,
+		TextSize = 13,
+		LayoutOrder = nextOrder(),
+	}, parent)
+	corner(button, 6)
+	stroke(button)
+	button.MouseButton1Click:Connect(function()
+		safeCall(onClick)
+	end)
+	return button
+end
+
+--------------------------------------------------------------------------
+-- Arrastre de ventana, minimizar, teclas
+--------------------------------------------------------------------------
+do
+	local dragging = false
+	local dragStart, startPos
+
+	titleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = main.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	track(UserInputService.InputChanged:Connect(function(input)
+		local moving = input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		if not moving then
+			return
+		end
+		if dragging then
+			local delta = input.Position - dragStart
+			main.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
+			)
+		end
+		if activeSliderDrag then
+			activeSliderDrag(input.Position.X)
+		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeSliderDrag = nil
+		end
+	end))
+end
+
+local expanded = true
+minimizeButton.MouseButton1Click:Connect(function()
+	expanded = not expanded
+	content.Visible = expanded
+	main.Size = expanded and UDim2.fromOffset(WINDOW_W, WINDOW_H) or UDim2.fromOffset(WINDOW_W, TITLE_H + 1)
+	minimizeButton.Text = expanded and "–" or "+"
+end)
+
+closeButton.MouseButton1Click:Connect(function()
+	main.Visible = false
+end)
+
+track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == Config.MenuKey then
+		main.Visible = not main.Visible
+	end
+end))
+
+--------------------------------------------------------------------------
+-- Contenido del menu
+--------------------------------------------------------------------------
+local sliderR, sliderG, sliderB, preview
+
+local function refreshColor()
+	style.color = Color3.fromRGB(sliderR.Value, sliderG.Value, sliderB.Value)
+	preview.BackgroundColor3 = style.color
+	applyStyle()
+end
+
+local function formatInt(value)
+	return string.format("%d", value)
+end
+
+local function formatPercent(value)
+	return string.format("%d%%", math.round(value * 100))
+end
+
+local genCard = addCard("Generadores")
+
+addToggle(genCard, "ESP de generadores", false, setEsp)
+
+addToggle(genCard, "Mostrar etiqueta y distancia", style.labels, function(value)
+	style.labels = value
+	applyStyle()
+end)
+
+addSlider(genCard, "Transparencia del relleno", 0, 1, style.fill, 0.05, formatPercent, function(value)
+	style.fill = value
+	applyStyle()
+end)
+
+local colorCard = addCard("Color")
+
+do
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, colorCard)
+	preview = new("Frame", {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundColor3 = style.color,
+		BorderSizePixel = 0,
+	}, row)
+	corner(preview, 4)
+end
+
+local default = Config.DefaultColor
+sliderR = addSlider(colorCard, "Rojo", 0, 255, math.round(default.R * 255), 1, formatInt, refreshColor)
+sliderG = addSlider(colorCard, "Verde", 0, 255, math.round(default.G * 255), 1, formatInt, refreshColor)
+sliderB = addSlider(colorCard, "Azul", 0, 255, math.round(default.B * 255), 1, formatInt, refreshColor)
+
+do
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 26),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+	}, colorCard)
+	new("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, row)
+
+	for index, color in ipairs(QuickColors) do
+		local swatch = new("TextButton", {
+			Size = UDim2.fromOffset(26, 26),
+			BackgroundColor3 = color,
+			BorderSizePixel = 0,
+			Text = "",
+			AutoButtonColor = false,
+			LayoutOrder = index,
+		}, row)
+		corner(swatch, 6)
+		stroke(swatch)
+		swatch.MouseButton1Click:Connect(function()
+			sliderR.Set(math.round(color.R * 255), true)
+			sliderG.Set(math.round(color.G * 255), true)
+			sliderB.Set(math.round(color.B * 255), true)
+			refreshColor()
+		end)
+	end
+end
+
+local menuCard = addCard("Menu")
+addButton(menuCard, "Descargar script", function()
+	shared.GenHub.Unload()
+end)
+
+--------------------------------------------------------------------------
+-- Descarga
+--------------------------------------------------------------------------
+local function unload()
+	for _, callback in ipairs(Cleanup.callbacks) do
+		pcall(callback)
+	end
+	for _, connection in ipairs(Cleanup.connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	for _, instance in ipairs(Cleanup.instances) do
+		pcall(function()
+			instance:Destroy()
+		end)
+	end
+	table.clear(Cleanup.callbacks)
+	table.clear(Cleanup.connections)
+	table.clear(Cleanup.instances)
+	if shared.GenHub and shared.GenHub.Unload == unload then
+		shared.GenHub = nil
+	end
+end
+
+screenGui.Parent = guiParent
+shared.GenHub = { Unload = unload, Config = Config }
+print("[GenHub] Cargado. " .. Config.MenuKey.Name .. " abre y cierra el menu.")
