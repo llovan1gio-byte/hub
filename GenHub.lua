@@ -790,6 +790,12 @@ local function startGuard()
 	guardActive = true
 	savedIconEnabled = UserInputService.MouseIconEnabled
 	RunService:BindToRenderStep(GUARD_NAME, Enum.RenderPriority.Last.Value, function()
+		if cameraHold then
+			-- Boton de camara mantenido sobre el mundo: no tocamos el mouse, lo controla el juego.
+			cursor.Visible = false
+			return
+		end
+		cursor.Visible = true
 		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 		UserInputService.MouseIconEnabled = false
 		local position = UserInputService:GetMouseLocation()
@@ -811,6 +817,7 @@ local function stopGuard()
 end
 
 local function setMenuVisible(visible)
+	cameraHold = false
 	main.Visible = visible
 	cursor.Visible = visible
 	if visible then
@@ -832,6 +839,14 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 	if input.KeyCode == Config.MenuKey then
 		setMenuVisible(not main.Visible)
+	elseif input.UserInputType == Config.CameraButton and main.Visible then
+		cameraHold = true
+	end
+end))
+
+track(UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Config.CameraButton then
+		cameraHold = false
 	end
 end))
 
