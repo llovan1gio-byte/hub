@@ -36,8 +36,10 @@ local Config = {
 	Subtitle = "Violence District",
 	MenuKey = Enum.KeyCode.RightShift,
 
-	-- Ruta bajo Workspace (de tus capturas de Dex).
-	Path = { "Map", "Generators" },
+	-- Carpeta del mapa bajo Workspace y nombres posibles de la carpeta de generadores.
+	-- En una captura de Dex salia "Generators"; en el log de una ronda real salio "new Generators".
+	MapPath = { "Map" },
+	FolderNames = { "Generators", "new Generators" },
 
 	-- Limite de seguridad (el motor dibuja como maximo 31 Highlight a la vez).
 	MaxEntries = 24,
@@ -268,22 +270,29 @@ local function addEntry(inst)
 	entryCount += 1
 end
 
-local function findFolder()
+local function findFolders()
 	local node = Workspace
-	for _, name in ipairs(Config.Path) do
+	for _, name in ipairs(Config.MapPath) do
 		node = node:FindFirstChild(name)
 		if not node then
-			return nil
+			return {}
 		end
 	end
-	return node
+	local found = {}
+	for _, name in ipairs(Config.FolderNames) do
+		local folder = node:FindFirstChild(name)
+		if folder then
+			table.insert(found, folder)
+		end
+	end
+	return found
 end
 
 local function sync()
-	local folder = findFolder()
+	local folders = findFolders()
 	local present = {}
 
-	if folder then
+	for _, folder in ipairs(folders) do
 		for _, child in ipairs(folder:GetChildren()) do
 			if child:IsA("Model") or child:IsA("BasePart") then
 				present[child] = true
@@ -304,10 +313,11 @@ local function sync()
 		removeEntry(inst)
 	end
 
-	if not folder then
-		status("Esperando Workspace." .. table.concat(Config.Path, ".") .. " (no existe todavia)")
+	if #folders == 0 then
+		status("Esperando una carpeta de generadores en Workspace." .. table.concat(Config.MapPath, ".")
+			.. " (" .. table.concat(Config.FolderNames, " / ") .. "): no existe todavia")
 	else
-		status(entryCount .. " generadores resaltados")
+		status(entryCount .. " generadores resaltados en " .. #folders .. " carpeta(s)")
 	end
 end
 
