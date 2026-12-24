@@ -1,13 +1,14 @@
 --[[
-    GenHub.lua - hub gris y limpio con ESP de generadores para Violence District (Roblox), cliente, Luau.
+    GenHub.lua - hub gris, compacto y limpio con ESP de generadores para Violence District (Roblox), cliente, Luau.
     Estado: NO ejecutado ni probado.
 
-    Datos tomados de tus capturas de Dex:
-      Workspace.Map.Generators > varios hijos llamados "Generator"
-    Supuesto a verificar: cada "Generator" es un Model (por el icono).
+    Datos tomados de tus logs de Dex:
+      La carpeta de generadores bajo Workspace.Map cambia de nombre entre rondas
+      (Generators / new Generators / Generator). Cada generador es un Model "Generator" con un hijo "GeneratorBody".
     Desconocido: si el juego guarda el progreso/estado de cada generador. Por eso no hay color de "terminado".
 
     Abrir/cerrar el menu: Config.MenuKey (por defecto RightShift).
+    Mientras el menu esta abierto: el mouse se libera y se dibuja un cursor propio (el juego puede ocultar el del sistema).
     Control por consola: shared.GenHub.Unload()
     Reemplaza a GenESP.lua: si estaba cargado, este script lo detiene.
 ]]
@@ -37,9 +38,14 @@ local Config = {
 	MenuKey = Enum.KeyCode.RightShift,
 
 	-- Carpeta del mapa bajo Workspace y nombres posibles de la carpeta de generadores.
-	-- En una captura de Dex salia "Generators"; en el log de una ronda real salio "new Generators".
 	MapPath = { "Map" },
-	FolderNames = { "Generators", "new Generators" },
+	FolderNames = { "Generators", "new Generators", "Generator" },
+
+	-- Deteccion por contenido: cualquier carpeta directa de Map que tenga un Model llamado
+	-- ModelName con un hijo llamado BodyName (datos del log de una ronda real).
+	AutoDetect = true,
+	ModelName = "Generator",
+	BodyName = "GeneratorBody",
 
 	-- Limite de seguridad (el motor dibuja como maximo 31 Highlight a la vez).
 	MaxEntries = 24,
@@ -278,11 +284,23 @@ local function findFolders()
 			return {}
 		end
 	end
-	local found = {}
+	local found, seen = {}, {}
 	for _, name in ipairs(Config.FolderNames) do
 		local folder = node:FindFirstChild(name)
-		if folder then
+		if folder and not seen[folder] then
+			seen[folder] = true
 			table.insert(found, folder)
+		end
+	end
+	if Config.AutoDetect then
+		for _, child in ipairs(node:GetChildren()) do
+			if child:IsA("Folder") and not seen[child] then
+				local model = child:FindFirstChild(Config.ModelName)
+				if model and model:IsA("Model") and model:FindFirstChild(Config.BodyName) then
+					seen[child] = true
+					table.insert(found, child)
+				end
+			end
 		end
 	end
 	return found
@@ -381,26 +399,31 @@ local screenGui = new("ScreenGui", {
 })
 table.insert(Cleanup.instances, screenGui)
 
-local WINDOW_W, WINDOW_H, TITLE_H = 360, 440, 40
+local WINDOW_W, WINDOW_MAX_H, TITLE_H = 340, 420, 40
 
 local main = new("Frame", {
 	Name = "Main",
-	Size = UDim2.fromOffset(WINDOW_W, WINDOW_H),
-	Position = UDim2.new(0, 40, 0.5, -WINDOW_H / 2),
+	Size = UDim2.fromOffset(WINDOW_W, 300),
+	Position = UDim2.new(0, 40, 0.5, -150),
 	BackgroundColor3 = Theme.Bg,
 	BorderSizePixel = 0,
 	ClipsDescendants = true,
+	Active = true,
 }, screenGui)
 corner(main, 10)
 stroke(main)
 
--- Boton modal: libera el mouse cuando el juego lo tiene bloqueado (no verificado en este juego).
-new("TextButton", {
-	Size = UDim2.fromOffset(0, 0),
-	BackgroundTransparency = 1,
-	Text = "",
-	Modal = true,
-}, main)
+-- Cursor propio: el juego puede ocultar el del sistema mientras el menu esta abierto.
+local cursor = new("Frame", {
+	Size = UDim2.fromOffset(10, 10),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+	BorderSizePixel = 0,
+	ZIndex = 1000,
+	Visible = false,
+}, screenGui)
+corner(cursor, 5)
+stroke(cursor, Color3.fromRGB(0, 0, 0))
 
 local titleBar = new("Frame", {
 	Size = UDim2.new(1, 0, 0, TITLE_H),
@@ -664,13 +687,13 @@ end
 
 local function addButton(parent, text, onClick)
 	local button = new("TextButton", {
-		Size = UDim2.new(1, 0, 0, 30),
+		Size = UDim2.new(1, 0, 0, 26),
 		BackgroundColor3 = Theme.Bg,
 		BorderSizePixel = 0,
 		Text = text,
-		TextColor3 = Theme.Text,
+		TextColor3 = Theme.Dim,
 		Font = Enum.Font.Gotham,
-		TextSize = 13,
+		TextSize = 12,
 		LayoutOrder = nextOrder(),
 	}, parent)
 	corner(button, 6)
@@ -682,8 +705,20 @@ local function addButton(parent, text, onClick)
 end
 
 --------------------------------------------------------------------------
--- Arrastre de ventana, minimizar, teclas
+-- Ventana: ajuste de altura, arrastre, minimizar
 --------------------------------------------------------------------------
+local expanded = true
+
+local function fitWindow()
+	if not expanded then
+		return
+	end
+	local height = math.min(TITLE_H + 1 + content.AbsoluteCanvasSize.Y, WINDOW_MAX_H)
+	main.Size = UDim2.fromOffset(WINDOW_W, math.max(height, TITLE_H + 60))
+end
+
+track(content:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(fitWindow))
+
 do
 	local dragging = false
 	local dragStart, startPos
@@ -726,16 +761,65 @@ do
 	end))
 end
 
-local expanded = true
 minimizeButton.MouseButton1Click:Connect(function()
 	expanded = not expanded
 	content.Visible = expanded
-	main.Size = expanded and UDim2.fromOffset(WINDOW_W, WINDOW_H) or UDim2.fromOffset(WINDOW_W, TITLE_H + 1)
+	if expanded then
+		fitWindow()
+	else
+		main.Size = UDim2.fromOffset(WINDOW_W, TITLE_H + 1)
+	end
 	minimizeButton.Text = expanded and "–" or "+"
 end)
 
+--------------------------------------------------------------------------
+-- Mouse: mientras el menu esta abierto se libera y se dibuja un cursor propio
+--------------------------------------------------------------------------
+local GUARD_NAME = "GenHubMouse_" .. HttpService:GenerateGUID(false)
+local guardActive = false
+local savedIconEnabled = nil
+
+local function startGuard()
+	if guardActive then
+		return
+	end
+	guardActive = true
+	savedIconEnabled = UserInputService.MouseIconEnabled
+	RunService:BindToRenderStep(GUARD_NAME, Enum.RenderPriority.Last.Value, function()
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		UserInputService.MouseIconEnabled = false
+		local position = UserInputService:GetMouseLocation()
+		cursor.Position = UDim2.fromOffset(position.X, position.Y)
+	end)
+end
+
+local function stopGuard()
+	if not guardActive then
+		return
+	end
+	guardActive = false
+	pcall(function()
+		RunService:UnbindFromRenderStep(GUARD_NAME)
+	end)
+	if savedIconEnabled ~= nil then
+		UserInputService.MouseIconEnabled = savedIconEnabled
+	end
+end
+
+local function setMenuVisible(visible)
+	main.Visible = visible
+	cursor.Visible = visible
+	if visible then
+		startGuard()
+	else
+		stopGuard()
+	end
+end
+
+table.insert(Cleanup.callbacks, stopGuard)
+
 closeButton.MouseButton1Click:Connect(function()
-	main.Visible = false
+	setMenuVisible(false)
 end)
 
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -743,20 +827,15 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		return
 	end
 	if input.KeyCode == Config.MenuKey then
-		main.Visible = not main.Visible
+		setMenuVisible(not main.Visible)
 	end
 end))
 
 --------------------------------------------------------------------------
--- Contenido del menu
+-- Contenido del menu (una sola tarjeta, compacta)
 --------------------------------------------------------------------------
-local sliderR, sliderG, sliderB, preview
-
-local function refreshColor()
-	style.color = Color3.fromRGB(sliderR.Value, sliderG.Value, sliderB.Value)
-	preview.BackgroundColor3 = style.color
-	applyStyle()
-end
+local sliderR, sliderG, sliderB
+local rgbButton
 
 local function formatInt(value)
 	return string.format("%d", value)
@@ -766,75 +845,122 @@ local function formatPercent(value)
 	return string.format("%d%%", math.round(value * 100))
 end
 
+local function setColor(color)
+	style.color = color
+	if rgbButton then
+		rgbButton.BackgroundColor3 = color
+	end
+	applyStyle()
+end
+
+local function refreshColorFromSliders()
+	setColor(Color3.fromRGB(sliderR.Value, sliderG.Value, sliderB.Value))
+end
+
 local genCard = addCard("Generadores")
 
 addToggle(genCard, "ESP de generadores", false, setEsp)
 
-addToggle(genCard, "Mostrar etiqueta y distancia", style.labels, function(value)
+addToggle(genCard, "Etiqueta y distancia", style.labels, function(value)
 	style.labels = value
 	applyStyle()
 end)
 
-addSlider(genCard, "Transparencia del relleno", 0, 1, style.fill, 0.05, formatPercent, function(value)
+addSlider(genCard, "Transparencia", 0, 1, style.fill, 0.05, formatPercent, function(value)
 	style.fill = value
 	applyStyle()
 end)
 
-local colorCard = addCard("Color")
+-- Fila de color: etiqueta, colores rapidos y boton RGB (muestra el color actual y despliega los sliders)
+local colorRow = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 28),
+	BackgroundTransparency = 1,
+	LayoutOrder = nextOrder(),
+}, genCard)
 
-do
-	local row = new("Frame", {
-		Size = UDim2.new(1, 0, 0, 14),
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, colorCard)
-	preview = new("Frame", {
-		Size = UDim2.new(1, 0, 1, 0),
-		BackgroundColor3 = style.color,
-		BorderSizePixel = 0,
-	}, row)
-	corner(preview, 4)
-end
+new("TextLabel", {
+	BackgroundTransparency = 1,
+	Size = UDim2.new(0, 44, 1, 0),
+	Text = "Color",
+	TextColor3 = Theme.Text,
+	Font = Enum.Font.Gotham,
+	TextSize = 13,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, colorRow)
+
+local swatchHolder = new("Frame", {
+	Position = UDim2.fromOffset(48, 0),
+	Size = UDim2.new(1, -96, 1, 0),
+	BackgroundTransparency = 1,
+}, colorRow)
+
+new("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	VerticalAlignment = Enum.VerticalAlignment.Center,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, swatchHolder)
+
+rgbButton = new("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, 0, 0.5, 0),
+	Size = UDim2.fromOffset(44, 22),
+	BackgroundColor3 = style.color,
+	BorderSizePixel = 0,
+	Text = "RGB",
+	TextColor3 = Color3.fromRGB(255, 255, 255),
+	TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
+	TextStrokeTransparency = 0.4,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	AutoButtonColor = false,
+}, colorRow)
+corner(rgbButton, 6)
+stroke(rgbButton)
+
+local rgbPanel = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Visible = false,
+	LayoutOrder = nextOrder(),
+}, genCard)
+
+new("UIListLayout", {
+	Padding = UDim.new(0, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, rgbPanel)
 
 local default = Config.DefaultColor
-sliderR = addSlider(colorCard, "Rojo", 0, 255, math.round(default.R * 255), 1, formatInt, refreshColor)
-sliderG = addSlider(colorCard, "Verde", 0, 255, math.round(default.G * 255), 1, formatInt, refreshColor)
-sliderB = addSlider(colorCard, "Azul", 0, 255, math.round(default.B * 255), 1, formatInt, refreshColor)
+sliderR = addSlider(rgbPanel, "Rojo", 0, 255, math.round(default.R * 255), 1, formatInt, refreshColorFromSliders)
+sliderG = addSlider(rgbPanel, "Verde", 0, 255, math.round(default.G * 255), 1, formatInt, refreshColorFromSliders)
+sliderB = addSlider(rgbPanel, "Azul", 0, 255, math.round(default.B * 255), 1, formatInt, refreshColorFromSliders)
 
-do
-	local row = new("Frame", {
-		Size = UDim2.new(1, 0, 0, 26),
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, colorCard)
-	new("UIListLayout", {
-		FillDirection = Enum.FillDirection.Horizontal,
-		Padding = UDim.new(0, 8),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-	}, row)
+rgbButton.MouseButton1Click:Connect(function()
+	rgbPanel.Visible = not rgbPanel.Visible
+	task.defer(fitWindow)
+end)
 
-	for index, color in ipairs(QuickColors) do
-		local swatch = new("TextButton", {
-			Size = UDim2.fromOffset(26, 26),
-			BackgroundColor3 = color,
-			BorderSizePixel = 0,
-			Text = "",
-			AutoButtonColor = false,
-			LayoutOrder = index,
-		}, row)
-		corner(swatch, 6)
-		stroke(swatch)
-		swatch.MouseButton1Click:Connect(function()
-			sliderR.Set(math.round(color.R * 255), true)
-			sliderG.Set(math.round(color.G * 255), true)
-			sliderB.Set(math.round(color.B * 255), true)
-			refreshColor()
-		end)
-	end
+for index, color in ipairs(QuickColors) do
+	local swatch = new("TextButton", {
+		Size = UDim2.fromOffset(20, 20),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+		Text = "",
+		AutoButtonColor = false,
+		LayoutOrder = index,
+	}, swatchHolder)
+	corner(swatch, 6)
+	stroke(swatch)
+	swatch.MouseButton1Click:Connect(function()
+		sliderR.Set(math.round(color.R * 255), true)
+		sliderG.Set(math.round(color.G * 255), true)
+		sliderB.Set(math.round(color.B * 255), true)
+		setColor(color)
+	end)
 end
 
-local menuCard = addCard("Menu")
-addButton(menuCard, "Descargar script", function()
+addButton(genCard, "Descargar script", function()
 	shared.GenHub.Unload()
 end)
 
@@ -865,4 +991,6 @@ end
 
 screenGui.Parent = guiParent
 shared.GenHub = { Unload = unload, Config = Config }
+setMenuVisible(true)
+task.defer(fitWindow)
 print("[GenHub] Cargado. " .. Config.MenuKey.Name .. " abre y cierra el menu.")
